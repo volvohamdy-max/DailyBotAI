@@ -73,9 +73,27 @@ async function getGoldCandlesResilient(interval, wantedBars = null) {
     return calibrateToLiveGold(raw, interval, 'SHARED');
   }
   const promise = (async () => {
-    const raw = await getBinanceGoldProxyRaw(interval, required);
-    recoveryCache.set(key, { raw, time:Date.now(), source:'Binance-PAXG-Proxy' });
-    return raw;
+    try {
+      const raw = await getBinanceGoldProxyRaw(interval, required);
+      recoveryCache.set(key, { raw, time:Date.now(), source:'Binance-PAXG-Proxy' });
+      return raw;
+    } catch (proxyError) {
+      const reason = proxyError?.response?.status || proxyError?.message || 'unknown';
+      console.log(`⚠️ GOLD PROXY UNAVAILABLE ${interval}: ${reason} | falling back to the market data chain`);
+      const fallback = await marketService.getCandles('XAUUSD', interval);
+      const rows = (Array.isArray(fallback) ? fallback : []).map(c => ({
+        timestamp: Number(c?.timestamp),
+        open: Number(c?.open),
+        high: Number(c?.high),
+        low: Number(c?.low),
+        close: Number(c?.close),
+        volume: Number(c?.volume || 0)
+      })).filter(c => Number.isFinite(c.timestamp) && Number.isFinite(c.close));
+      if (rows.length < Math.min(required, minBars(interval))) throw proxyError;
+      recoveryCache.set(key, { raw: rows, time:Date.now(), source:'market-chain' });
+      console.log(`✅ GOLD CANDLES FALLBACK ${interval} | source=market-chain | bars=${rows.length}`);
+      return rows;
+    }
   })();
   inFlight.set(key, promise);
   try {
