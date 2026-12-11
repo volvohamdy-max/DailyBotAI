@@ -59,6 +59,83 @@ async function calibrateToLiveGold(rows, interval, sourceLabel) {
   return calibrated;
 }
 
+const TWELVE_INTERVALS = {
+  '1min': '1min',
+  '5min': '5min',
+  '15min': '15min',
+  '30min': '30min',
+  '1h': '1h',
+  '4h': '4h',
+  '1day': '1day',
+  '1week': '1week',
+  '1month': '1month'
+};
+
+function twelveStamp(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return NaN;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return Date.parse(text + 'T00:00:00Z');
+  return Date.parse(text.replace(' ', 'T') + (/Z$|[+-]\d{2}:?\d{2}$/.test(text) ? '' : 'Z'));
+}
+
+function normalizeRows(list) {
+  return (Array.isArray(list) ? list : []).map(c => ({
+    timestamp: Number(c && c.timestamp),
+    open: Number(c && c.open),
+    high: Number(c && c.high),
+    low: Number(c && c.low),
+    close: Number(c && c.close),
+    volume: Number((c && c.volume) || 0)
+  })).filter(c => Number.isFinite(c.timestamp) && Number.isFinite(c.close)).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+async function twelveGoldCandles(interval, wanted) {
+  const map = TWELVE_INTERVALS[interval];
+  if (!map) throw new Error('Unsupported TwelveData interval: ' + interval);
+  const key = process.env.TWELVE_DATA_KEY || process.env.TWELVEDATA_API_KEY || (require('../config').twelveDataKey || '');
+  if (!key) throw new Error('TWELVE_DATA_KEY not configured');
+  const outputsize = Math.min(5000, Math.max(150, Number(wanted) || 0));
+  const { data } = await axios.get('https://api.twelvedata.com/time_series', {
+    params: { symbol: 'XAU/USD', interval: map, outputsize, apikey: key, timezone: 'UTC' },
+    timeout: Number(process.env.MARKET_PROVIDER_TIMEOUT_MS) || 10000
+  });
+  if (!data || data.status === 'error' || !Array.isArray(data.values) || !data.values.length) {
+    throw new Error('TwelveData XAU ' + interval + ': ' + (data && (data.message || data.status) || 'no values'));
+  }
+  return data.values.map(v => ({
+    timestamp: twelveStamp(v.datetime),
+    open: Number(v.open),
+    high: Number(v.high),
+    low: Number(v.low),
+    close: Number(v.close),
+    volume: Number(v.volume || 0)
+  })).filter(c => Number.isFinite(c.timestamp) && Number.isFinite(c.close)).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+async function fallbackGoldCandles(interval, required) {
+  const need = minBars(interval);
+  let lastError = null;
+  try {
+    const rows = normalizeRows(await marketService.getCandles('XAUUSD', interval));
+    if (rows.length >= need) return { rows, source: 'market-chain' };
+    lastError = new Error('market chain short ' + rows.length + '/' + need);
+    if (rows.length >= 60) {
+      console.log('GOLD CHAIN SHORT ' + interval + ': ' + rows.length + ' bars, keeping them');
+      return { rows, source: 'market-chain-partial' };
+    }
+  } catch (error) {
+    lastError = error;
+  }
+  try {
+    const rows = await twelveGoldCandles(interval, required);
+    if (rows.length >= Math.min(need, 60)) return { rows, source: 'twelvedata' };
+    lastError = new Error('twelvedata short ' + rows.length + '/' + need);
+  } catch (error) {
+    lastError = error;
+  }
+  throw lastError || new Error('No gold candle source available for ' + interval);
+}
+
 async function getGoldCandlesResilient(interval, wantedBars = null) {
   const required = Math.max(minBars(interval), Number(wantedBars) || 0);
   const key = `XAUUSD:${interval}:${required}`;
@@ -79,20 +156,17 @@ async function getGoldCandlesResilient(interval, wantedBars = null) {
       return raw;
     } catch (proxyError) {
       const reason = proxyError?.response?.status || proxyError?.message || 'unknown';
-      console.log(`⚠️ GOLD PROXY UNAVAILABLE ${interval}: ${reason} | falling back to the market data chain`);
-      const fallback = await marketService.getCandles('XAUUSD', interval);
-      const rows = (Array.isArray(fallback) ? fallback : []).map(c => ({
-        timestamp: Number(c?.timestamp),
-        open: Number(c?.open),
-        high: Number(c?.high),
-        low: Number(c?.low),
-        close: Number(c?.close),
-        volume: Number(c?.volume || 0)
-      })).filter(c => Number.isFinite(c.timestamp) && Number.isFinite(c.close));
-      if (rows.length < Math.min(required, minBars(interval))) throw proxyError;
-      recoveryCache.set(key, { raw: rows, time:Date.now(), source:'market-chain' });
-      console.log(`✅ GOLD CANDLES FALLBACK ${interval} | source=market-chain | bars=${rows.length}`);
-      return rows;
+      console.log(`⚠️ GOLD PROXY UNAVAILABLE ${interval}: ${reason} | falling back`);
+      let result;
+      try {
+        result = await fallbackGoldCandles(interval, required);
+      } catch (fallbackError) {
+        console.log(`❌ GOLD CANDLES UNAVAILABLE ${interval}: ${fallbackError?.message || fallbackError}`);
+        throw proxyError;
+      }
+      recoveryCache.set(key, { raw: result.rows, time:Date.now(), source:result.source });
+      console.log(`✅ GOLD CANDLES FALLBACK ${interval} | source=${result.source} | bars=${result.rows.length}`);
+      return result.rows;
     }
   })();
   inFlight.set(key, promise);
