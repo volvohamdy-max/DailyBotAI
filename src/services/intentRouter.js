@@ -161,8 +161,20 @@ function isNegative(text) {
   return normalized.split(' ').some(word => NO_SET.has(word));
 }
 
+// True when the words look like something the bot already knows how to answer,
+// so the caller should hand them to the normal text path instead of asking a
+// clarifying question.
+function looksLikeKnownCommand(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return false;
+  if (raw.startsWith('/')) return true;
+  const normalized = normalize(raw);
+  if (!normalized) return false;
+  return PREPARED.some(intent => intent.normalizedKeywords.some(keyword => keyword && normalized.includes(keyword)));
+}
+
 function listIntents() {
   return INTENTS.map(intent => ({ id: intent.id, trigger: intent.trigger, mutates: intent.mutates }));
 }
 
-module.exports = { matchIntent, isAffirmative, isNegative, listIntents };
+module.exports = { matchIntent, isAffirmative, isNegative, looksLikeKnownCommand, listIntents };

@@ -7,7 +7,8 @@
 // clear yes. Unmatched speech falls through as ordinary text, unchanged.
 const axios = require('axios');
 const { transcribeAudio, providerSummary } = require('../services/transcription');
-const { matchIntent, isAffirmative, isNegative, listIntents } = require('../services/intentRouter');
+const { matchIntent, isAffirmative, isNegative, looksLikeKnownCommand, listIntents } = require('../services/intentRouter');
+const config = require('../config');
 
 const MAX_FILE_BYTES = 20 * 1024 * 1024; // Telegram Bot API bot download limit
 const DOWNLOAD_TIMEOUT_MS = Number(process.env.VOICE_DOWNLOAD_TIMEOUT_MS) || 30000;
@@ -28,6 +29,16 @@ const EXT_BY_MIME = {
 };
 
 const pendingConfirm = new Map();
+
+function isOwner(ctx) {
+  const admins = (config.adminIds || []).map(String);
+  return admins.length > 0 && admins.includes(String(ctx.from && ctx.from.id));
+}
+
+function transcriptPreview(ctx, transcript) {
+  if (!isOwner(ctx)) return '';
+  return ' | text=' + JSON.stringify(String(transcript).slice(0, 60));
+}
 
 function isEnglish(ctx) {
   return !!(ctx && ctx.state && ctx.state.language === 'en');
@@ -148,11 +159,17 @@ module.exports = function registerVoiceNotes(bot) {
     }
 
     const transcript = result.text;
-    console.log(`✅ VOICE TRANSCRIBED | chat=${chatId} | provider=${result.provider} | model=${result.model} | chars=${transcript.length}`);
+    console.log(`✅ VOICE TRANSCRIBED | chat=${chatId} | provider=${result.provider} | model=${result.model} | chars=${transcript.length}${transcriptPreview(ctx, transcript)}`);
 
     const intent = matchIntent(transcript);
     if (!intent) {
-      console.log(`🧭 INTENT none | chat=${chatId} | passing transcript through as text`);
+      if (!looksLikeKnownCommand(transcript)) {
+        console.log(`🧭 INTENT none | chat=${chatId} | asking what he meant`);
+        return ctx.reply(en
+          ? '🎙️ I did not catch what you want. Do you mean the daily gold plan, the gold zone radar, or the gold read (buy or sell)?'
+          : '🎙️ مش فهمت المطلوب من الكلام ده. تحب خطة الذهب اليومية، ولا رادار مناطق الذهب، ولا تحليل الذهب (أشتري ولا أبيع)؟');
+      }
+      console.log(`🧭 INTENT none | chat=${chatId} | looks like a known command, passing through as text`);
       try {
         return await routeText(bot, ctx, transcript, 'transcript');
       } catch (error) {
