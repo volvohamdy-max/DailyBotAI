@@ -1,11 +1,18 @@
-// Voice / audio note support:
-//   1. download the note through the Telegram file link
-//   2. transcribe it (Groq first, OpenAI as fallback)
-//   3. interpret the transcript against the commands this bot already has
-//   4. run it through the same update path a typed message takes
+// Voice / audio / video-note support:
+//   1. download the media through the Telegram file link
+//   2. for video notes and video documents, pull the audio track with ffmpeg
+//      when it is installed, otherwise hand the mp4 straight to the transcriber
+//   3. transcribe (Groq first, OpenAI as fallback)
+//   4. interpret the transcript against the commands this bot already has
+//   5. run it through the same update path a typed message takes
 // Anything that changes state asks for confirmation first and only runs after a
-// clear yes. Unmatched speech falls through as ordinary text, unchanged.
+// clear yes. Speech that matches nothing gets one short question instead of
+// silence, unless it looks like a command the bot already knows.
 const axios = require('axios');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawn } = require('child_process');
 const { transcribeAudio, providerSummary } = require('../services/transcription');
 const { matchIntent, isAffirmative, isNegative, looksLikeKnownCommand, listIntents } = require('../services/intentRouter');
 const config = require('../config');
@@ -25,7 +32,10 @@ const EXT_BY_MIME = {
   'audio/wav': 'wav',
   'audio/x-wav': 'wav',
   'audio/webm': 'webm',
-  'audio/flac': 'flac'
+  'audio/flac': 'flac',
+  'video/mp4': 'mp4',
+  'video/quicktime': 'mov',
+  'video/webm': 'webm'
 };
 
 const pendingConfirm = new Map();
@@ -44,12 +54,26 @@ function isEnglish(ctx) {
   return !!(ctx && ctx.state && ctx.state.language === 'en');
 }
 
-function fileExtension(media) {
+function extensionFor(media, fallback) {
   const mime = String((media && media.mime_type) || '').toLowerCase();
   if (EXT_BY_MIME[mime]) return EXT_BY_MIME[mime];
-  const path = String((media && media.file_path) || '');
-  const ext = path.split('.').pop();
-  return ext && ext.length <= 5 ? ext : 'ogg';
+  const name = String((media && (media.file_name || media.file_path)) || '');
+  const ext = name.split('.').pop();
+  return ext && ext.length <= 5 ? ext : fallback;
+}
+
+// Which field of the message carries media, and how to treat it.
+function pickMedia(message) {
+  if (message.voice) return { media: message.voice, kind: 'voice', ext: extensionFor(message.voice, 'ogg'), isVideo: false };
+  if (message.audio) return { media: message.audio, kind: 'audio', ext: extensionFor(message.audio, 'mp3'), isVideo: false };
+  if (message.video_note) return { media: message.video_note, kind: 'video_note', ext: 'mp4', isVideo: true };
+  const doc = message.document;
+  if (doc) {
+    const mime = String(doc.mime_type || '').toLowerCase();
+    if (mime.startsWith('audio/')) return { media: doc, kind: 'document_audio', ext: extensionFor(doc, 'mp3'), isVideo: false };
+    if (mime.startsWith('video/')) return { media: doc, kind: 'document_video', ext: extensionFor(doc, 'mp4'), isVideo: true };
+  }
+  return null;
 }
 
 async function downloadTelegramFile(ctx, fileId) {
@@ -62,17 +86,59 @@ async function downloadTelegramFile(ctx, fileId) {
     maxContentLength: MAX_FILE_BYTES
   });
   const buffer = Buffer.from(response.data);
-  if (!buffer.length) throw new Error('Downloaded voice file is empty');
+  if (!buffer.length) throw new Error('Downloaded media is empty');
   return buffer;
 }
 
-// Re-inject the text as if it had been typed. voice/audio are removed so this
-// handler cannot match its own synthetic update.
+function runFfmpeg(args) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    } catch (error) {
+      return reject(error);
+    }
+    let stderr = '';
+    child.stderr.on('data', chunk => { if (stderr.length < 4000) stderr += chunk.toString(); });
+    child.on('error', reject);
+    child.on('close', code => resolve({ code, stderr }));
+  });
+}
+
+// Video notes carry their audio in an mp4 track. When ffmpeg exists we send a
+// small mono ogg; when it does not, the mp4 itself goes to the transcriber,
+// which accepts mp4 directly.
+async function audioForTranscription(buffer, ext, isVideo) {
+  if (!isVideo) return { buffer, filename: `media.${ext}`, mime: ext === 'ogg' ? 'audio/ogg' : undefined, route: 'direct' };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-'));
+  const input = path.join(dir, `in.${ext}`);
+  const output = path.join(dir, 'out.ogg');
+  try {
+    fs.writeFileSync(input, buffer);
+    const result = await runFfmpeg(['-hide_banner', '-loglevel', 'error', '-y', '-i', input, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', output]);
+    if (result.code === 0 && fs.existsSync(output)) {
+      const audio = fs.readFileSync(output);
+      if (audio.length) return { buffer: audio, filename: 'video-note.ogg', mime: 'audio/ogg', route: 'ffmpeg' };
+    }
+    const missing = /ENOENT|not found/i.test(result.stderr || '');
+    console.log(`⚠️ VIDEO AUDIO EXTRACT FAILED | code=${result.code}${missing ? ' | ffmpeg missing' : ''} | sending the ${ext} as-is`);
+    return { buffer, filename: `media.${ext}`, mime: `video/${ext === 'mp4' ? 'mp4' : ext}`, route: 'raw-video' };
+  } catch (error) {
+    console.log(`⚠️ VIDEO AUDIO EXTRACT ERROR | ${error && error.message} | sending the ${ext} as-is`);
+    return { buffer, filename: `media.${ext}`, mime: `video/${ext === 'mp4' ? 'mp4' : ext}`, route: 'raw-video' };
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
+  }
+}
+
+// Re-inject the text as if it had been typed. The media fields are removed so
+// this handler cannot match its own synthetic update.
 function buildTextUpdate(ctx, text) {
   const message = { ...ctx.message, text };
   delete message.voice;
   delete message.audio;
   delete message.video_note;
+  delete message.document;
   return { ...ctx.update, message };
 }
 
@@ -126,40 +192,43 @@ module.exports = function registerVoiceNotes(bot) {
       console.log(`🚫 INTENT CONFIRM DECLINED | chat=${chatId} | intent=${pending.id}`);
       return ctx.reply(en ? 'Cancelled. Nothing changed.' : 'تمام، لغيت. مفيش حاجة اتغيرت.');
     }
-    // Any other message drops the pending request and continues normally.
     pendingConfirm.delete(chatId);
     return next();
   });
 
-  bot.on(['voice', 'audio'], async (ctx) => {
+  bot.on(['voice', 'audio', 'video_note', 'document'], async (ctx) => {
     const en = isEnglish(ctx);
     const message = ctx.message || {};
-    const media = message.voice || message.audio;
     const chatId = ctx.chat && ctx.chat.id;
+    const picked = pickMedia(message);
+    if (!picked) return;
+
+    const { media, kind, ext, isVideo } = picked;
     if (!media || !media.file_id) return;
 
-    const kind = message.voice ? 'voice' : 'audio';
-    console.log(`🎙️ VOICE RECEIVED | chat=${chatId} | kind=${kind} | bytes=${media.file_size || '?'} | seconds=${media.duration || '?'}`);
+    console.log(`🎙️ MEDIA RECEIVED | chat=${chatId} | kind=${kind} | bytes=${media.file_size || '?'} | seconds=${media.duration || '?'}`);
 
     if (Number(media.file_size || 0) > MAX_FILE_BYTES) {
       return ctx.reply(en
-        ? '🎙️ That voice note is too big for me to download (over 20 MB). Send a shorter one.'
-        : '🎙️ الرسالة الصوتية أكبر من الحد المسموح للتحميل (20 ميجا). ابعت واحدة أقصر.');
+        ? '🎙️ That file is too big for me to download (over 20 MB). Send a shorter one.'
+        : '🎙️ الملف أكبر من الحد المسموح للتحميل (20 ميجا). ابعت واحد أقصر.');
     }
 
     let result;
     try {
       const buffer = await downloadTelegramFile(ctx, media.file_id);
-      result = await transcribeAudio(buffer, `voice.${fileExtension(media)}`, media.mime_type);
+      const prepared = await audioForTranscription(buffer, ext, isVideo);
+      if (prepared.route !== 'direct') console.log(`🎬 MEDIA AUDIO ROUTE | kind=${kind} | route=${prepared.route}`);
+      result = await transcribeAudio(prepared.buffer, prepared.filename, prepared.mime);
     } catch (error) {
-      console.log(`❌ VOICE TRANSCRIBE FAILED | chat=${chatId} | ${error && error.message}`);
+      console.log(`❌ MEDIA TRANSCRIBE FAILED | chat=${chatId} | kind=${kind} | ${error && error.message}`);
       return ctx.reply(en
-        ? '🎙️ I could not hear that voice note. Send it again, or type it.'
-        : '🎙️ معرفتش أسمع الرسالة الصوتية. ابعتها تاني أو اكتبها.');
+        ? '🎙️ I could not hear that message. Send it again, or type it.'
+        : '🎙️ معرفتش أسمع الرسالة دي. ابعتها تاني أو اكتبها.');
     }
 
     const transcript = result.text;
-    console.log(`✅ VOICE TRANSCRIBED | chat=${chatId} | provider=${result.provider} | model=${result.model} | chars=${transcript.length}${transcriptPreview(ctx, transcript)}`);
+    console.log(`✅ MEDIA TRANSCRIBED | chat=${chatId} | kind=${kind} | provider=${result.provider} | model=${result.model} | chars=${transcript.length}${transcriptPreview(ctx, transcript)}`);
 
     const intent = matchIntent(transcript);
     if (!intent) {
@@ -173,7 +242,7 @@ module.exports = function registerVoiceNotes(bot) {
       try {
         return await routeText(bot, ctx, transcript, 'transcript');
       } catch (error) {
-        console.log(`❌ VOICE ROUTING FAILED | chat=${chatId} | ${error && error.message}`);
+        console.log(`❌ MEDIA ROUTING FAILED | chat=${chatId} | ${error && error.message}`);
         return ctx.reply(en
           ? '🎙️ I heard you but could not finish that request. Try again.'
           : '🎙️ سمعت الرسالة لكن حصل خطأ في التنفيذ. جرب تاني.');
@@ -186,7 +255,7 @@ module.exports = function registerVoiceNotes(bot) {
         if (intent.callback) return await routeCallback(bot, ctx, intent.callback, 'intent:' + intent.id);
         return await routeText(bot, ctx, intent.trigger, 'intent:' + intent.id);
       } catch (error) {
-        console.log(`❌ VOICE ROUTING FAILED | chat=${chatId} | intent=${intent.id} | ${error && error.message}`);
+        console.log(`❌ MEDIA ROUTING FAILED | chat=${chatId} | intent=${intent.id} | ${error && error.message}`);
         return ctx.reply(en
           ? '🎙️ I heard you but could not finish that request. Try again.'
           : '🎙️ سمعت الرسالة لكن حصل خطأ في التنفيذ. جرب تاني.');
@@ -200,6 +269,6 @@ module.exports = function registerVoiceNotes(bot) {
       : `🎙️ فهمت إنك عايز: ${intent.trigger.replace(/^\S+\s/, '')}. دي بتغيّر حاجة في حسابك، قولي أيوه وأنا أفتحها.`);
   });
 
-  console.log(`🎙️ VOICE NOTES READY | voice + audio handler registered | transcription=${providerSummary()}`);
+  console.log(`🎙️ VOICE NOTES READY | voice + audio + video_note + document handler registered | transcription=${providerSummary()}`);
   console.log(`🧭 INTENT LAYER READY | ${intents.length} intents | state-changing intents ask for confirmation first`);
 };
