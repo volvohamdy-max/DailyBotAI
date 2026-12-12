@@ -19,6 +19,7 @@ const INTENTS = [
   {
     id: 'gold_analysis',
     trigger: '🥇 تحليل الذهب',
+    callback: 'gold_tf_ALL',
     mutates: false,
     keywords: ['اشتري ولا ابيع', 'أشتري ولا أبيع', 'اشتري ولا ابيع', 'شراء ولا بيع', 'رايك في الذهب', 'رأيك في الذهب', 'تحليل الذهب', 'حلل الذهب', 'الذهب رايح فين', 'gold analysis', 'analyze gold', 'buy or sell', 'gold view']
   },

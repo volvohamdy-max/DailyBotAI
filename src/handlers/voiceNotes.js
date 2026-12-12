@@ -65,6 +65,27 @@ function buildTextUpdate(ctx, text) {
   return { ...ctx.update, message };
 }
 
+// Some features are only reachable through their inline button. Building the
+// callback update lets an intent open that exact handler, so the reply is the
+// real feature output instead of a menu the user then has to tap through.
+function buildCallbackUpdate(ctx, data) {
+  return {
+    update_id: ctx.update.update_id,
+    callback_query: {
+      id: 'voice-' + Date.now(),
+      from: ctx.from,
+      message: ctx.message,
+      chat_instance: 'voice-router',
+      data
+    }
+  };
+}
+
+function routeCallback(bot, ctx, data, source) {
+  console.log(`🧭 ROUTED ${source} | chat=${ctx.chat && ctx.chat.id} | callback=${data}`);
+  return bot.handleUpdate(buildCallbackUpdate(ctx, data));
+}
+
 function routeText(bot, ctx, text, source) {
   console.log(`🧭 ROUTED ${source} | chat=${ctx.chat && ctx.chat.id} | chars=${String(text).length}`);
   return bot.handleUpdate(buildTextUpdate(ctx, text));
@@ -145,6 +166,7 @@ module.exports = function registerVoiceNotes(bot) {
     if (!intent.mutates) {
       console.log(`🧭 INTENT ${intent.id} | chat=${chatId} | direct`);
       try {
+        if (intent.callback) return await routeCallback(bot, ctx, intent.callback, 'intent:' + intent.id);
         return await routeText(bot, ctx, intent.trigger, 'intent:' + intent.id);
       } catch (error) {
         console.log(`❌ VOICE ROUTING FAILED | chat=${chatId} | intent=${intent.id} | ${error && error.message}`);
