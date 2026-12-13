@@ -10,6 +10,41 @@ const marketService = require('./marketService');
 const recoveryCache = new Map();
 const inFlight = new Map();
 
+// ---------------------------------------------------------------------------
+// Provider pressure control.
+// The daily plan asks for 1day + 4h + 1h at the same instant, on top of the
+// bot's background polling. Every outbound candle request in this module goes
+// through one queue with a minimum gap so three requests never land on a free
+// tier provider at the same moment.
+// ---------------------------------------------------------------------------
+const PROVIDER_GAP_MS = Number(process.env.GOLD_CANDLE_PROVIDER_GAP_MS) || 1200;
+const TWELVE_429_COOLDOWN_MS = Number(process.env.GOLD_CANDLE_TWELVE_429_COOLDOWN_MS) || 5 * 60 * 1000;
+const PROXY_HOST_BLOCK_MS = 30 * 60 * 1000;
+
+let providerTail = Promise.resolve();
+let lastProviderAt = 0;
+let twelveCooldownUntil = 0;
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+function paced(task) {
+  const run = async () => {
+    const gap = PROVIDER_GAP_MS - (Date.now() - lastProviderAt);
+    if (gap > 0) await sleep(gap);
+    try {
+      return await task();
+    } finally {
+      lastProviderAt = Date.now();
+    }
+  };
+  const p = providerTail.then(run, run);
+  providerTail = p.catch(() => {});
+  return p;
+}
+
+function httpStatus(error) { return Number(error?.response?.status) || null; }
+function is429(error) { return httpStatus(error) === 429 || /\b429\b/.test(String(error?.message || '')); }
+
 function recoveryCacheMs(interval) {
   if (interval === '5min') return 5 * 60 * 1000;
   if (interval === '15min') return 15 * 60 * 1000;
@@ -38,14 +73,43 @@ function binanceInterval(interval) {
   })[interval] || null;
 }
 
+// Binance answers 451 for api.binance.com from this host for every interval.
+// data-api.binance.vision is the public market-data mirror, serves the same
+// klines and is not blocked here, so it is tried first; api.binance.com stays
+// as a last resort and is put on a cooldown the first time it 451s.
+const PROXY_HOSTS = [
+  process.env.BINANCE_MARKET_DATA_BASE,
+  'https://data-api.binance.vision',
+  'https://api.binance.com'
+].filter(Boolean);
+const proxyHostBlockedUntil = new Map();
+
 async function getBinanceGoldProxyRaw(interval, wanted) {
   const tf = binanceInterval(interval);
   if (!tf) throw new Error(`Unsupported Binance gold proxy interval: ${interval}`);
   const limit = Math.max(150, Math.min(1000, wanted + 30));
-  const { data } = await axios.get('https://api.binance.com/api/v3/klines', { params: { symbol: 'PAXGUSDT', interval: tf, limit }, timeout: Number(process.env.MARKET_PROVIDER_TIMEOUT_MS) || 10000 });
-  const rows = (Array.isArray(data) ? data : []).map(r => ({ timestamp:Number(r[0]), open:Number(r[1]), high:Number(r[2]), low:Number(r[3]), close:Number(r[4]), volume:Number(r[5] || 0) })).filter(r => Number.isFinite(r.timestamp) && [r.open,r.high,r.low,r.close].every(Number.isFinite));
-  if (rows.length < wanted) throw new Error(`PAXGUSDT short history ${rows.length}/${wanted}`);
-  return rows;
+  let lastError = null;
+  for (let i = 0; i < PROXY_HOSTS.length; i++) {
+    const host = PROXY_HOSTS[i];
+    if ((proxyHostBlockedUntil.get(host) || 0) > Date.now()) continue;
+    try {
+      const { data } = await paced(() => axios.get(`${host}/api/v3/klines`, { params: { symbol: 'PAXGUSDT', interval: tf, limit }, timeout: Number(process.env.MARKET_PROVIDER_TIMEOUT_MS) || 10000 }));
+      const rows = (Array.isArray(data) ? data : []).map(r => ({ timestamp:Number(r[0]), open:Number(r[1]), high:Number(r[2]), low:Number(r[3]), close:Number(r[4]), volume:Number(r[5] || 0) })).filter(r => Number.isFinite(r.timestamp) && [r.open,r.high,r.low,r.close].every(Number.isFinite));
+      if (rows.length < wanted) throw new Error(`PAXGUSDT short history ${rows.length}/${wanted}`);
+      if (i > 0) console.log(`✅ GOLD PROXY ${interval} via ${host} (${rows.length} bars)`);
+      return rows;
+    } catch (error) {
+      lastError = error;
+      const status = httpStatus(error);
+      if (status === 451 || status === 403 || status === 418) {
+        proxyHostBlockedUntil.set(host, Date.now() + PROXY_HOST_BLOCK_MS);
+        console.log(`🚫 GOLD PROXY HOST BLOCKED ${host} ${interval}: ${status} | skipped for ${Math.round(PROXY_HOST_BLOCK_MS / 60000)}m`);
+      } else {
+        console.log(`⚠️ GOLD PROXY ${interval} ${host} failed: ${status || error.message}`);
+      }
+    }
+  }
+  throw lastError || new Error(`No gold proxy host reachable for ${interval}`);
 }
 
 async function calibrateToLiveGold(rows, interval, sourceLabel) {
@@ -92,53 +156,136 @@ function normalizeRows(list) {
 async function twelveGoldCandles(interval, wanted) {
   const map = TWELVE_INTERVALS[interval];
   if (!map) throw new Error('Unsupported TwelveData interval: ' + interval);
+  if (twelveCooldownUntil > Date.now()) throw new Error('TWELVEDATA_COOLDOWN ' + Math.ceil((twelveCooldownUntil - Date.now()) / 1000) + 's');
   const key = process.env.TWELVE_DATA_KEY || process.env.TWELVEDATA_API_KEY || (require('../config').twelveDataKey || '');
   if (!key) throw new Error('TWELVE_DATA_KEY not configured');
   const outputsize = Math.min(5000, Math.max(150, Number(wanted) || 0));
-  const { data } = await axios.get('https://api.twelvedata.com/time_series', {
-    params: { symbol: 'XAU/USD', interval: map, outputsize, apikey: key, timezone: 'UTC' },
-    timeout: Number(process.env.MARKET_PROVIDER_TIMEOUT_MS) || 10000
-  });
-  if (!data || data.status === 'error' || !Array.isArray(data.values) || !data.values.length) {
-    throw new Error('TwelveData XAU ' + interval + ': ' + (data && (data.message || data.status) || 'no values'));
+  try {
+    const { data } = await paced(() => axios.get('https://api.twelvedata.com/time_series', {
+      params: { symbol: 'XAU/USD', interval: map, outputsize, apikey: key, timezone: 'UTC' },
+      timeout: Number(process.env.MARKET_PROVIDER_TIMEOUT_MS) || 10000
+    }));
+    if (!data || data.status === 'error' || !Array.isArray(data.values) || !data.values.length) {
+      throw new Error('TwelveData XAU ' + interval + ': ' + (data && (data.message || data.status) || 'no values'));
+    }
+    return data.values.map(v => ({
+      timestamp: twelveStamp(v.datetime),
+      open: Number(v.open),
+      high: Number(v.high),
+      low: Number(v.low),
+      close: Number(v.close),
+      volume: Number(v.volume || 0)
+    })).filter(c => Number.isFinite(c.timestamp) && Number.isFinite(c.close)).sort((a, b) => a.timestamp - b.timestamp);
+  } catch (error) {
+    if (is429(error)) {
+      twelveCooldownUntil = Date.now() + TWELVE_429_COOLDOWN_MS;
+      console.log(`🧊 TWELVEDATA 429 on ${interval}: pausing gold candles for ${Math.round(TWELVE_429_COOLDOWN_MS / 60000)}m`);
+    }
+    throw error;
   }
-  return data.values.map(v => ({
-    timestamp: twelveStamp(v.datetime),
-    open: Number(v.open),
-    high: Number(v.high),
-    low: Number(v.low),
-    close: Number(v.close),
-    volume: Number(v.volume || 0)
-  })).filter(c => Number.isFinite(c.timestamp) && Number.isFinite(c.close)).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+// H4 and D1 have no working provider from this host: Sifting has no H4/D1,
+// Dukascopy serves 1min-1h only, TwelveData is rate limited. Build them from
+// the H1 series instead, so no extra provider request and no extra 429.
+const DERIVED_FACTORS = { '4h': 4, '1day': 24 };
+const HOUR_MS = 60 * 60 * 1000;
+let hourlyMemo = { rows: null, time: 0 };
+
+function aggregateCandles(rows, factor, intervalMs) {
+  const groups = new Map();
+  for (const c of rows) {
+    const bucket = Math.floor(Number(c.timestamp) / intervalMs) * intervalMs;
+    const g = groups.get(bucket);
+    if (!g) {
+      groups.set(bucket, { timestamp:bucket, open:c.open, high:c.high, low:c.low, close:c.close, volume:Number(c.volume || 0) });
+    } else {
+      if (c.high > g.high) g.high = c.high;
+      if (c.low < g.low) g.low = c.low;
+      g.close = c.close;
+      g.volume += Number(c.volume || 0);
+    }
+  }
+  return Array.from(groups.values()).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+async function hourlyCandlesForDerivation(wanted) {
+  if (hourlyMemo.rows && hourlyMemo.rows.length >= wanted && Date.now() - hourlyMemo.time < 10 * 60 * 1000) return hourlyMemo.rows;
+  const cached = recoveryCache.get('XAUUSD:1h');
+  if (cached && Array.isArray(cached.raw) && cached.raw.length >= wanted && Date.now() - cached.time < 30 * 60 * 1000) {
+    hourlyMemo = { rows: cached.raw, time: Date.now() };
+    return cached.raw;
+  }
+  let rows = null;
+  try {
+    rows = await getBinanceGoldProxyRaw('1h', wanted);
+  } catch (error) {
+    console.log(`⚠️ GOLD DERIVE H1 proxy: ${error.message}`);
+  }
+  if (!rows || !rows.length) {
+    rows = normalizeRows(await marketService.getCandles('XAUUSD', '1h'));
+  }
+  if (!Array.isArray(rows) || !rows.length) throw new Error('no H1 series available to derive from');
+  hourlyMemo = { rows, time: Date.now() };
+  return rows;
+}
+
+async function derivedGoldCandles(interval, required) {
+  const factor = DERIVED_FACTORS[interval];
+  if (!factor) return null;
+  const wanted = Math.min(1000, Math.max(240, (required + 2) * factor));
+  const h1 = await hourlyCandlesForDerivation(wanted);
+  const rows = aggregateCandles(h1, factor, factor * HOUR_MS);
+  if (rows.length < Math.min(required, 20)) {
+    throw new Error(`derived ${interval}: only ${rows.length} bars from ${h1.length} H1`);
+  }
+  return { rows, source: `derived-h1-x${factor}` };
 }
 
 async function fallbackGoldCandles(interval, required) {
   const need = minBars(interval);
-  let lastError = null;
+  const failures = [];
+
+  // 1. Higher timeframes first: built from H1, no extra provider pressure.
+  if (DERIVED_FACTORS[interval]) {
+    try {
+      const derived = await derivedGoldCandles(interval, need);
+      if (derived) return derived;
+    } catch (error) {
+      failures.push(`derived-h1: ${error.message}`);
+    }
+  }
+
+  // 2. The market chain that 5min/15min/1h already use.
   try {
     const rows = normalizeRows(await marketService.getCandles('XAUUSD', interval));
     if (rows.length >= need) return { rows, source: 'market-chain' };
-    lastError = new Error('market chain short ' + rows.length + '/' + need);
     if (rows.length >= 60) {
       console.log('GOLD CHAIN SHORT ' + interval + ': ' + rows.length + ' bars, keeping them');
       return { rows, source: 'market-chain-partial' };
     }
+    failures.push(`market-chain: short ${rows.length}/${need}`);
   } catch (error) {
-    lastError = error;
+    failures.push(`market-chain: ${error.message}`);
   }
+
+  // 3. TwelveData last: it is rate limited on the free tier.
   try {
     const rows = await twelveGoldCandles(interval, required);
     if (rows.length >= Math.min(need, 60)) return { rows, source: 'twelvedata' };
-    lastError = new Error('twelvedata short ' + rows.length + '/' + need);
+    failures.push(`twelvedata: short ${rows.length}/${need}`);
   } catch (error) {
-    lastError = error;
+    failures.push(`twelvedata: ${error.message}`);
   }
-  throw lastError || new Error('No gold candle source available for ' + interval);
+
+  throw new Error(`No gold candle source for ${interval} (${failures.join(' | ')})`);
 }
 
 async function getGoldCandlesResilient(interval, wantedBars = null) {
   const required = Math.max(minBars(interval), Number(wantedBars) || 0);
-  const key = `XAUUSD:${interval}:${required}`;
+  // Keyed by interval only: the plan asks for 1h twice (140 bars and the 1h
+  // frame), and one shared fetch serves both.
+  const key = `XAUUSD:${interval}`;
   const cached = recoveryCache.get(key);
   if (cached && cached.raw?.length >= required && cacheIsCurrent(cached, interval)) {
     console.log(`GOLD CANDLE RAW CACHE: XAUUSD:${interval} | source=Binance-PAXG-Proxy | bars=${cached.raw.length}`);
@@ -161,8 +308,11 @@ async function getGoldCandlesResilient(interval, wantedBars = null) {
       try {
         result = await fallbackGoldCandles(interval, required);
       } catch (fallbackError) {
-        console.log(`❌ GOLD CANDLES UNAVAILABLE ${interval}: ${fallbackError?.message || fallbackError}`);
-        throw proxyError;
+        console.log(`❌ GOLD CANDLES UNAVAILABLE ${interval}: ${fallbackError?.message || fallbackError} | proxy=${reason}`);
+        // Report the real reason the fallback chain failed. Throwing the proxy
+        // 451 here is what made the plan, the console and the user message all
+        // blame Binance instead of the provider that actually broke.
+        throw fallbackError instanceof Error ? fallbackError : new Error(String(fallbackError));
       }
       recoveryCache.set(key, { raw: result.rows, time:Date.now(), source:result.source });
       console.log(`✅ GOLD CANDLES FALLBACK ${interval} | source=${result.source} | bars=${result.rows.length}`);

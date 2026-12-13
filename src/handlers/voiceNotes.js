@@ -1,7 +1,8 @@
 // Voice / audio / video-note support:
 //   1. download the media through the Telegram file link
-//   2. for video notes and video documents, pull the audio track with ffmpeg
-//      when it is installed, otherwise hand the mp4 straight to the transcriber
+//   2. for video notes and video documents, pull the audio track with ffmpeg;
+//      when that fails the handler says so plainly instead of sending the
+//      whole video to the transcriber
 //   3. transcribe (Groq first, OpenAI as fallback)
 //   4. interpret the transcript against the commands this bot already has
 //   5. run it through the same update path a typed message takes
@@ -15,7 +16,6 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { transcribeAudio, providerSummary } = require('../services/transcription');
 const { matchIntent, isAffirmative, isNegative, looksLikeKnownCommand, listIntents } = require('../services/intentRouter');
-const config = require('../config');
 
 const MAX_FILE_BYTES = 20 * 1024 * 1024; // Telegram Bot API bot download limit
 const DOWNLOAD_TIMEOUT_MS = Number(process.env.VOICE_DOWNLOAD_TIMEOUT_MS) || 30000;
@@ -40,16 +40,8 @@ const EXT_BY_MIME = {
 
 const pendingConfirm = new Map();
 
-function isOwner(ctx) {
-  const admins = (config.adminIds || []).map(String);
-  return admins.length > 0 && admins.includes(String(ctx.from && ctx.from.id));
-}
-
-function transcriptPreview(ctx, transcript) {
-  if (!isOwner(ctx)) return '';
-  return ' | text=' + JSON.stringify(String(transcript).slice(0, 60));
-}
-
+// Nothing the user actually said is written to the logs: only its length, the
+// detected intent and the routing outcome, which is what tuning needs.
 function isEnglish(ctx) {
   return !!(ctx && ctx.state && ctx.state.language === 'en');
 }
@@ -105,9 +97,15 @@ function runFfmpeg(args) {
   });
 }
 
-// Video notes carry their audio in an mp4 track. When ffmpeg exists we send a
-// small mono ogg; when it does not, the mp4 itself goes to the transcriber,
-// which accepts mp4 directly.
+// Video notes carry their audio in an mp4 track. We send a small mono ogg; if
+// ffmpeg is missing or the track cannot be pulled out, the handler fails with a
+// clear message rather than shipping the video to the transcriber.
+function audioExtractError(reason) {
+  const error = new Error(`audio extraction failed: ${reason}`);
+  error.code = 'AUDIO_EXTRACT_FAILED';
+  return error;
+}
+
 async function audioForTranscription(buffer, ext, isVideo) {
   if (!isVideo) return { buffer, filename: `media.${ext}`, mime: ext === 'ogg' ? 'audio/ogg' : undefined, route: 'direct' };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-'));
@@ -121,11 +119,14 @@ async function audioForTranscription(buffer, ext, isVideo) {
       if (audio.length) return { buffer: audio, filename: 'video-note.ogg', mime: 'audio/ogg', route: 'ffmpeg' };
     }
     const missing = /ENOENT|not found/i.test(result.stderr || '');
-    console.log(`⚠️ VIDEO AUDIO EXTRACT FAILED | code=${result.code}${missing ? ' | ffmpeg missing' : ''} | sending the ${ext} as-is`);
-    return { buffer, filename: `media.${ext}`, mime: `video/${ext === 'mp4' ? 'mp4' : ext}`, route: 'raw-video' };
+    const lastLine = String(result.stderr || '').trim().split('\n').pop().slice(0, 160);
+    const reason = missing ? 'ffmpeg missing' : (lastLine || `ffmpeg exit ${result.code}`);
+    console.log(`⚠️ VIDEO AUDIO EXTRACT FAILED | code=${result.code}${missing ? ' | ffmpeg missing' : ''} | ${reason}`);
+    throw audioExtractError(`code=${result.code} | ${reason}`);
   } catch (error) {
-    console.log(`⚠️ VIDEO AUDIO EXTRACT ERROR | ${error && error.message} | sending the ${ext} as-is`);
-    return { buffer, filename: `media.${ext}`, mime: `video/${ext === 'mp4' ? 'mp4' : ext}`, route: 'raw-video' };
+    if (error && error.code === 'AUDIO_EXTRACT_FAILED') throw error;
+    console.log(`⚠️ VIDEO AUDIO EXTRACT ERROR | ${error && error.message}`);
+    throw audioExtractError((error && error.message) || 'ffmpeg could not run');
   } finally {
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
   }
@@ -221,6 +222,12 @@ module.exports = function registerVoiceNotes(bot) {
       if (prepared.route !== 'direct') console.log(`🎬 MEDIA AUDIO ROUTE | kind=${kind} | route=${prepared.route}`);
       result = await transcribeAudio(prepared.buffer, prepared.filename, prepared.mime);
     } catch (error) {
+      if (error && error.code === 'AUDIO_EXTRACT_FAILED') {
+        console.log(`❌ MEDIA AUDIO EXTRACT FAILED | chat=${chatId} | kind=${kind} | ${error.message}`);
+        return ctx.reply(en
+          ? '🎙️ I could not pull the sound out of that video. Send it as a voice note, or type what you want.'
+          : '🎙️ معرفتش أستخرج الصوت من الفيديو ده. ابعته فويس عادي، أو اكتب اللي عايزه.');
+      }
       console.log(`❌ MEDIA TRANSCRIBE FAILED | chat=${chatId} | kind=${kind} | ${error && error.message}`);
       return ctx.reply(en
         ? '🎙️ I could not hear that message. Send it again, or type it.'
@@ -228,7 +235,7 @@ module.exports = function registerVoiceNotes(bot) {
     }
 
     const transcript = result.text;
-    console.log(`✅ MEDIA TRANSCRIBED | chat=${chatId} | kind=${kind} | provider=${result.provider} | model=${result.model} | chars=${transcript.length}${transcriptPreview(ctx, transcript)}`);
+    console.log(`✅ MEDIA TRANSCRIBED | chat=${chatId} | kind=${kind} | provider=${result.provider} | model=${result.model} | chars=${transcript.length}`);
 
     const intent = matchIntent(transcript);
     if (!intent) {
