@@ -4,7 +4,7 @@ const config = require('../config');
 function localDecision(indicators) {
   const bullish = indicators.ema20 > indicators.ema50 && indicators.macd.histogram > 0 && indicators.rsi < 70;
   const bearish = indicators.ema20 < indicators.ema50 && indicators.macd.histogram < 0 && indicators.rsi > 30;
-  const action = bullish ? 'BUY' : bearish ? 'SELL' : 'WAIT';
+  const action = bullish ? 'BUY' : bearish ? 'SELL' : (indicators.direction === 'BUY' || indicators.direction === 'SELL' ? indicators.direction : 'WAIT');
   const entry = indicators.lastPrice;
   const risk = indicators.atr * 1.5;
   return {
