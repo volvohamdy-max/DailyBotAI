@@ -58,7 +58,7 @@ function recoveryCacheMs(interval) {
 }
 function candleBucket(timestamp, interval) { return Math.floor(Number(timestamp) / recoveryCacheMs(interval)); }
 function cacheIsCurrent(cached, interval) { return !!cached && Number.isFinite(cached.time) && candleBucket(cached.time, interval) === candleBucket(Date.now(), interval); }
-function minBars(interval) { if (interval === '5min') return 120; if (interval === '15min') return 100; if (interval === '1h') return 100; return 100; }
+function minBars(interval) { if (interval === '5min') return 120; if (interval === '15min') return 100; if (interval === '1h') return 100; if (interval === '1month') return 60; return 100; }
 function binanceInterval(interval) {
   return ({
     '1min':'1m',
