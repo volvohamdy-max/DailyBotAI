@@ -72,6 +72,12 @@ function getOpenSignals() {
   return db.prepare(`SELECT * FROM signal_log WHERE status = 'open' ORDER BY id ASC`).all();
 }
 
+function hasOpenSignal(strategy) {
+  ensureTable();
+  const row = db.prepare("SELECT id FROM signal_log WHERE status = 'open' AND strategy = ? LIMIT 1").get(String(strategy));
+  return !!row;
+}
+
 function getSignalById(id) {
   ensureTable();
   return db.prepare('SELECT * FROM signal_log WHERE id = ?').get(Number(id)) || null;
@@ -148,4 +154,4 @@ function getSignalStats(days) {
   };
 }
 
-module.exports = { ensureTable, insertSignal, getOpenSignals, getSignalById, closeSignal, touchSignal, getSignalStats };
+module.exports = { ensureTable, insertSignal, getOpenSignals, getSignalById, hasOpenSignal, closeSignal, touchSignal, getSignalStats };

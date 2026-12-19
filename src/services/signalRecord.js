@@ -1,4 +1,5 @@
-const { insertSignal, getOpenSignals, closeSignal, touchSignal } = require('../database/signalLog');
+const { insertSignal, getOpenSignals, closeSignal, touchSignal, hasOpenSignal } = require('../database/signalLog');
+const goldAvailableTrades = require('./goldAvailableTrades');
 const { getGoldCandlesResilient } = require('./goldCandleRecovery');
 const { isPairMarketOpen } = require('../utils/marketHours');
 
@@ -159,4 +160,41 @@ async function scoreOpenSignals(now = Date.now()) {
   return { open: open.length - closed, closed };
 }
 
-module.exports = { recordSignal, evaluateSignal, scoreOpenSignals, candlesFor, HORIZON_MS };
+
+// Silent evaluation pass: runs the same candidate logic the two trade buttons use,
+// on a timer, and writes what it would have produced. It has no bot instance and
+// no way to send anything - its only output is a row in signal_log.
+// One signal per strategy at a time: a strategy with an open row is skipped.
+async function runSilentEvaluation(options = {}) {
+  const now = options.now || Date.now();
+  if (!options.ignoreMarketHours && !isPairMarketOpen('XAUUSD')) {
+    return { skipped: 'MARKET_CLOSED', recorded: 0 };
+  }
+  const { results } = await goldAvailableTrades.getBestGoldTrade();
+  let recorded = 0;
+  let skipped = 0;
+  for (const result of Array.isArray(results) ? results : []) {
+    if (!result || !result.available) continue;
+    if (hasOpenSignal(result.type)) { skipped += 1; continue; }
+    const levels = result.levels || {};
+    recordSignal({
+      createdAt: now,
+      source: 'auto_eval',
+      strategy: result.type,
+      timeframe: result.cfg ? result.cfg.timeframe : null,
+      direction: result.direction,
+      entry: levels.entry,
+      stop: levels.sl ?? levels.stopLoss,
+      tp1: levels.tp1 ?? levels.target1,
+      tp2: levels.tp2 ?? levels.target2,
+      confluenceScore: result.score,
+      aiConfidence: result.confidence
+    });
+    recorded += 1;
+  }
+  console.log(`📒 SILENT EVAL | recorded=${recorded} skipped_open=${skipped}`);
+  return { recorded, skipped };
+}
+
+module.exports = { recordSignal, evaluateSignal, scoreOpenSignals, runSilentEvaluation, candlesFor, HORIZON_MS };
+
