@@ -14,10 +14,12 @@ const { checkEconomicNews } = require('./newsService');
 const { checkUpcomingNewsReliable } = require('./reliableUpcomingNews');
 const { refreshDailyNewsBrief } = require('./dailyNewsBriefService');
 const { runGoldZoneAutoAlerts } = require('./goldZoneAutoAlerts');
+const { scoreOpenSignals } = require('./signalRecord');
 
 let scanRunning=false, newsRunning=false, newsBriefRefreshRunning=false, monitorRunning=false;
 let copilotMonitorRunning=false, radarMonitorRunning=false, opportunityTeaserRunning=false, shadowSystemRunning=false;
 let vipEntryGuardRunning=false, goldZoneAlertRunning=false;
+let signalScoringRunning=false;
 
 function envEnabled(name, fallback=false) {
   const raw = process.env[name];
@@ -54,6 +56,9 @@ function startScheduler(bot) {
   cron.schedule('*/2 * * * *',async()=>{if(shadowSystemRunning){console.log('👻 Previous Shadow Engine cycle still running - skipped');return;}shadowSystemRunning=true;try{const created=await collectShadowOpportunities();await monitorShadowTrades();if(created>0)console.log(`👻 Shadow Engine: ${created} new opportunity(s)`);}catch(error){console.log('❌ Shadow Decision Engine:',error.message);}finally{shadowSystemRunning=false;}});
   cron.schedule('*/2 * * * *',async()=>{if(opportunityTeaserRunning)return;opportunityTeaserRunning=true;try{await runOpportunityTeaser(bot);}catch(error){console.log('❌ Public Opportunity Teaser:',error.message);}finally{opportunityTeaserRunning=false;}});
   cron.schedule('*/2 * * * *',async()=>{if(radarMonitorRunning){console.log('⚠️ Previous Opportunity Radar monitor still running - skipped');return;}radarMonitorRunning=true;try{await monitorOpportunityRadar(bot);}catch(error){console.log('❌ Opportunity Radar monitor:',error.message);}finally{radarMonitorRunning=false;}});
+  // Signal record: follow every open signal against live price and close it on
+  // what price actually did. Measurement only - it never sends anything.
+  cron.schedule('*/3 * * * *',async()=>{if(signalScoringRunning){console.log('⚠️ Previous signal scoring still running - skipped');return;}signalScoringRunning=true;try{const r=await scoreOpenSignals();if(r.closed)console.log(`📒 SIGNAL LOG CYCLE | closed=${r.closed} open=${r.open}`);}catch(err){console.log('❌ Signal log scoring:',err.message);}finally{signalScoringRunning=false;}});
   cron.schedule('*/30 * * * * *',async()=>{if(isForexWeekend())return;if(copilotMonitorRunning){console.log('⚠️ Previous Copilot monitor still running - skipped');return;}copilotMonitorRunning=true;try{await monitorCopilotTrades(bot);}catch(error){console.log('❌ Trade Copilot monitor error:',error.message);}finally{copilotMonitorRunning=false;}});
 }
 module.exports=startScheduler;

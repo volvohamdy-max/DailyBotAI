@@ -139,6 +139,34 @@ function initDatabase() {
     );
 
     CREATE INDEX IF NOT EXISTS idx_academy_progress_user ON academy_progress (telegram_id);
+
+    CREATE TABLE IF NOT EXISTS signal_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      created_at TEXT NOT NULL,
+      expires_at TEXT,
+      source TEXT NOT NULL,
+      strategy TEXT,
+      timeframe TEXT,
+      direction TEXT,
+      decision TEXT,
+      entry REAL,
+      stop_loss REAL,
+      tp1 REAL,
+      tp2 REAL,
+      confluence_score INTEGER,
+      ai_confidence REAL,
+      status TEXT NOT NULL DEFAULT 'open',
+      outcome TEXT,
+      close_price REAL,
+      closed_at TEXT,
+      realized_r REAL,
+      result TEXT,
+      checked_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_signal_log_status ON signal_log (status);
+    CREATE INDEX IF NOT EXISTS idx_signal_log_strategy ON signal_log (strategy);
+    CREATE INDEX IF NOT EXISTS idx_signal_log_created ON signal_log (created_at);
   `);
 
   // Safe migration for existing databases.

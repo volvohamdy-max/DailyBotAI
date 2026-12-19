@@ -1,4 +1,5 @@
 const { getStats } = require('../database/performance');
+const { getSignalStats } = require('../database/signalLog');
 const { findUser } = require('../database/users');
 const { isAdmin } = require('../utils/auth');
 
@@ -9,7 +10,7 @@ function pipText(value, withPlus = false) {
   return (withPlus&&n>0?'+':'')+n.toLocaleString('en-US',{minimumFractionDigits:1,maximumFractionDigits:1});
 }
 
-function formatStats(stats,en){
+function formatTradeStats(stats,en){
   if(!stats.total)return en?`📊 PERFORMANCE — ${stats.days} DAYS\n\nNo tracked trades yet.\n\nThe tracker starts collecting verified results from this version onward.`:`📊 أداء البوت — آخر ${stats.days} يوم\n\nلا توجد صفقات مسجلة في التتبع حتى الآن.\n\nسيبدأ النظام في تجميع النتائج الموثقة من هذه النسخة فصاعدًا.`;
 
   const strategyNames=en?
@@ -25,6 +26,41 @@ function formatStats(stats,en){
   return `📊 أداء البوت — آخر ${stats.days} يوم\n━━━━━━━━━━━━━━━━━━\n\n📌 الصفقات المتابعة: ${stats.total}\n🟢 مفتوحة: ${stats.open}\n✅ مغلقة: ${stats.closed}\n\n🎯 حققت TP1: ${stats.tp1} (${pct(stats.tp1Rate)})\n🏆 حققت TP2: ${stats.tp2} (${pct(stats.tp2Rate)})\n🛑 SL قبل TP1: ${stats.pureSl??stats.sl}\n🟡 TP1 ثم SL: ${stats.tp1ThenSl||0}\n\n💰 الأداء بالنقاط\n━━━━━━━━━━━━━━━━━━\n\n📈 إجمالي Pips:\n${pipText(stats.totalPips,true)}\n\n📊 متوسط الصفقة:\n${pipText(stats.avgPips,true)} Pips\n\n🟢 صفقات موجبة: ${stats.winningPipTrades??0}\n🔴 صفقات سالبة: ${stats.losingPipTrades??0}\n⚪ تعادل: ${stats.breakevenPipTrades??0}\n\n🏆 أفضل صفقة:\n${best?`#${best.tradeId} | ${pipText(best.pips,true)} Pips`:'غير متاح'}\n\n🛑 أسوأ صفقة:\n${worst?`#${worst.tradeId} | ${pipText(worst.pips)} Pips`:'غير متاح'}\n\nحسب الاستراتيجية:\n${strategyRows||'—'}\n\nحسب الأصل:\n${pairRows||'—'}\n\nℹ️ في XAUUSD يتم اعتبار حركة 0.01 = نقطة واحدة Pip.\n⚠️ الأداء السابق لا يضمن نتائج مستقبلية.`;
 }
 
+const SIGNAL_LABELS={
+  scalp:{ar:'⚡ سكالبينج',en:'⚡ Scalping'},
+  intraday:{ar:'📊 تداول يومي',en:'📊 Intraday'},
+  swing:{ar:'📈 سوينج',en:'📈 Swing'},
+  trend:{ar:'🧭 مع الاتجاه',en:'🧭 Trend'},
+  reversal:{ar:'🔄 انعكاس',en:'🔄 Reversal'},
+  daily_plan:{ar:'🎯 خطة اليوم',en:'🎯 Daily plan'}
+};
+
+function signalLabel(key,en){
+  const row=SIGNAL_LABELS[key];
+  return row?(en?row.en:row.ar):String(key||'—');
+}
+
+// Straight counts from the signal record. With a handful of rows it says so
+// instead of dressing the numbers up as a track record.
+function signalBlock(days,en){
+  const s=getSignalStats(days);
+  const header=en?`📒 SIGNAL RECORD — last ${s.days} days`:`📒 سجل الإشارات — آخر ${s.days} يوم`;
+  if(!s.total)return `${header}\n${en?'No signals recorded yet.':'لا توجد إشارات مسجلة بعد.'}`;
+  const rows=s.strategies.map(x=>{
+    const avgR=x.avgR==null?'—':`${x.avgR>0?'+':''}${x.avgR.toFixed(2)}R`;
+    const winRate=x.winRate==null?'—':`${x.winRate}%`;
+    return en
+      ? `${signalLabel(x.strategy,true)}: ${x.total} signal${x.total===1?'':'s'} | ${x.open} open | ${x.closed} closed | ${x.won} won / ${x.lost} lost | avg ${avgR} | win rate ${winRate}`
+      : `${signalLabel(x.strategy,false)}: ${x.total} إشارة | ${x.open} مفتوحة | ${x.closed} مغلقة | ${x.won} كسب / ${x.lost} خسارة | متوسط ${avgR} | نسبة الفوز ${winRate}`;
+  }).join('\n');
+  const small=s.closed>0&&s.closed<20?(en?`\n⚠️ ${s.closed} closed signal(s) — a sample, not a track record yet.`:`\n⚠️ ${s.closed} إشارة مغلقة بس — دي عينة مش سجل أداء لسه.`):'';
+  return `${header}\n${en?'Total':'الإجمالي'}: ${s.total} | ${en?'open':'مفتوحة'}: ${s.open} | ${en?'closed':'مغلقة'}: ${s.closed}\n\n${rows}${small}`;
+}
+
+function formatStats(stats,en){
+  return formatTradeStats(stats,en)+'\n\n'+signalBlock(stats.days,en);
+}
+
 function registerPerformance(bot){
   bot.command('performance',async ctx=>{
     if(!isAdmin(ctx.from?.id)) return ctx.reply(isEnglish(ctx)?'⛔ Performance statistics are available to admins only.':'⛔ سجل الأداء متاح للأدمن فقط.');
@@ -32,3 +68,4 @@ function registerPerformance(bot){
   });
 }
 module.exports=registerPerformance;
+module.exports.formatStats=formatStats;
