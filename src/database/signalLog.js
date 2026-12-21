@@ -9,6 +9,7 @@ function ensureTable() {
     CREATE TABLE IF NOT EXISTS signal_log (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       created_at TEXT NOT NULL,
+      pass_id TEXT,
       expires_at TEXT,
       source TEXT NOT NULL,
       strategy TEXT,
@@ -34,6 +35,21 @@ function ensureTable() {
     CREATE INDEX IF NOT EXISTS idx_signal_log_strategy ON signal_log (strategy);
     CREATE INDEX IF NOT EXISTS idx_signal_log_created ON signal_log (created_at);
   `);
+  ensurePassColumn();
+}
+
+// pass_id groups the rows one evaluation cycle wrote. A pass is one decision:
+// every strategy that fires in the same cycle shares the pass, because they all
+// enter at the same live price. A single-row cycle is a pass of one. Rows written
+// before this column existed are backfilled from created_at, which is one value
+// per cycle (same created_at and same entry means the same pass).
+function ensurePassColumn() {
+  const columns = db.prepare('PRAGMA table_info(signal_log)').all();
+  if (!columns.some((column) => column.name === 'pass_id')) {
+    db.exec('ALTER TABLE signal_log ADD COLUMN pass_id TEXT');
+  }
+  db.exec("UPDATE signal_log SET pass_id = created_at WHERE pass_id IS NULL OR pass_id = ''");
+  db.exec('CREATE INDEX IF NOT EXISTS idx_signal_log_pass ON signal_log (pass_id)');
 }
 
 function clean(value) {
@@ -45,11 +61,12 @@ function insertSignal(signal) {
   ensureTable();
   db.prepare(`
     INSERT INTO signal_log
-      (created_at, expires_at, source, strategy, timeframe, direction, decision,
+      (created_at, pass_id, expires_at, source, strategy, timeframe, direction, decision,
        entry, stop_loss, tp1, tp2, confluence_score, ai_confidence, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
   `).run(
     clean(signal.created_at),
+    clean(signal.pass_id),
     clean(signal.expires_at),
     clean(signal.source),
     clean(signal.strategy),

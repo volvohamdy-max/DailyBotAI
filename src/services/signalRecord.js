@@ -34,6 +34,7 @@ function recordSignal(input = {}) {
     const horizon = HORIZON_MS[strategy] || HORIZON_MS[input.source] || DEFAULT_HORIZON_MS;
     const id = insertSignal({
       created_at: created.toISOString(),
+      pass_id: input.passId || created.toISOString(),
       expires_at: new Date(created.getTime() + horizon).toISOString(),
       source: input.source || null,
       strategy,
@@ -171,6 +172,9 @@ async function runSilentEvaluation(options = {}) {
     return { skipped: 'MARKET_CLOSED', recorded: 0 };
   }
   const { results } = await goldAvailableTrades.getBestGoldTrade();
+  // Every row this cycle writes belongs to the same pass: one decision, several
+  // strategies, the same live entry price.
+  const passId = new Date(now).toISOString();
   let recorded = 0;
   let skipped = 0;
   for (const result of Array.isArray(results) ? results : []) {
@@ -179,6 +183,7 @@ async function runSilentEvaluation(options = {}) {
     const levels = result.levels || {};
     recordSignal({
       createdAt: now,
+      passId,
       source: 'auto_eval',
       strategy: result.type,
       timeframe: result.cfg ? result.cfg.timeframe : null,
