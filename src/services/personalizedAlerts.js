@@ -7,6 +7,8 @@ const {
 
 const MIN_SMART_SCORE = 70;
 const COOLDOWN_MINUTES = 30;
+const DAILY_ALERT_CAP = Math.max(1, Number(process.env.ALERT_DAILY_CAP) || 3);
+const OWNER_IDS = (require('../config').adminIds || []).map(String);
 const SEND_CONCURRENCY = Math.max(1, Number(process.env.VIP_ALERT_SEND_CONCURRENCY) || 8);
 const SEND_BATCH_PAUSE_MS = Math.max(0, Number(process.env.VIP_ALERT_BATCH_PAUSE_MS) || 250);
 
@@ -97,7 +99,15 @@ async function runPersonalizedAlerts(bot) {
   const jobs = [];
 
   for (const user of users) {
+    const isOwner = OWNER_IDS.includes(String(user.telegram_id));
+
+    if (!isOwner && !user.enabled) continue;
+    if (!isOwner && Number(user.alerts_today) >= DAILY_ALERT_CAP) continue;
+
+    let sentThisCycle = 0;
+
     for (const opportunity of opportunities) {
+      if (!isOwner && Number(user.alerts_today) + sentThisCycle >= DAILY_ALERT_CAP) break;
       if (!user.pairs.includes(opportunity.pair)) continue;
 
       const confidence = Number(opportunity.confidence);
@@ -109,6 +119,7 @@ async function runPersonalizedAlerts(bot) {
       // Reserve locally so duplicate opportunities in the same cycle cannot double-send.
       cooldownMap.set(cooldownKey, new Date().toISOString());
       jobs.push({ user, opportunity, confidence });
+      sentThisCycle++;
     }
   }
 
