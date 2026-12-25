@@ -114,12 +114,12 @@ This is information, not investment advice and not a binding purchase price.`;
 ده مش توصية ولا سعر شراء ملزم.`;
 }
 
-module.exports.buildEgyptGold = async function buildEgyptGold(en = false) {
+async function buildEgyptGold(en = false) {
   const data = await loadRates();
   return { text: buildText(data, en), data };
 };
 
-module.exports.registerEgyptGold = function registerEgyptGold(bot) {
+function registerEgyptGold(bot) {
   const labels = ['🇪🇬 سعر الدهب في مصر', '🇪🇬 Gold price in Egypt'];
 
   const handler = async (ctx) => {
@@ -138,3 +138,7 @@ module.exports.registerEgyptGold = function registerEgyptGold(bot) {
   bot.command('egp', handler);
   bot.hears(labels, handler);
 };
+
+module.exports = registerEgyptGold;
+module.exports.buildEgyptGold = buildEgyptGold;
+module.exports.registerEgyptGold = registerEgyptGold;
