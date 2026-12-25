@@ -24,11 +24,7 @@ async function sendWelcome(ctx, user) {
 ${text.welcomeBody}
 
 ${text.referralTitle}
-${refLink}
-
-━━━━━━━━━━━━━━
-
-${text.chooseService}`,
+${refLink}`,
     mainKeyboard(language, false, isVip)
   );
 }

@@ -117,7 +117,7 @@ function pairsKeyboard(ctx, pref) {
 
 function confidenceKeyboard(ctx, pref) {
   const en = lang(ctx) === 'en';
-  const values = [70, 75, 80, 85, 90, 95];
+  const values = [55, 60, 65, 70, 75, 80, 85, 90];
   const rows = [];
 
   for (let i = 0; i < values.length; i += 3) {
