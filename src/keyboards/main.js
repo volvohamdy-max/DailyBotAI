@@ -13,6 +13,7 @@ const mainKeyboard = (language = 'ar', isAdmin = false, isVip = false) => {
 };
 
 const goldCenterKeyboard = (language = 'ar') => Markup.keyboard([
+  [language === 'en' ? '🇪🇬 Gold price in Egypt' : '🇪🇬 سعر الدهب في مصر'],
   [language === 'en' ? '🎯 Daily Gold Plan' : '🎯 خطة الذهب اليومية'],
   [language === 'en' ? '🚨 Gold Zone Radar' : '🚨 رادار مناطق الذهب'],
   [language === 'en' ? '🥇 Gold Analysis' : '🥇 تحليل الذهب', language === 'en' ? '💰 Available Gold Trades' : '💰 صفقات الذهب المتاحة'],
