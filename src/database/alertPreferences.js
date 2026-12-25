@@ -33,7 +33,7 @@ function ensurePreference(telegramId) {
   db.prepare(`
     INSERT OR IGNORE INTO alert_preferences
       (telegram_id, enabled, min_confidence, pairs)
-    VALUES (?, 1, 80, ?)
+    VALUES (?, 1, 60, ?)
   `).run(id, JSON.stringify(DEFAULT_PAIRS));
 
   return getPreference(id);
@@ -55,7 +55,7 @@ function getPreference(telegramId) {
   return {
     telegram_id: row.telegram_id,
     enabled: Number(row.enabled) === 1,
-    min_confidence: Number(row.min_confidence) || 80,
+    min_confidence: Number(row.min_confidence) || 60,
     pairs: normalizePairs(row.pairs)
   };
 }
@@ -73,10 +73,10 @@ function setEnabled(telegramId, enabled) {
 }
 
 function setMinConfidence(telegramId, confidence) {
-  const allowed = [70, 75, 80, 85, 90, 95];
+  const allowed = [55, 60, 65, 70, 75, 80, 85, 90];
   const normalized = allowed.includes(Number(confidence))
     ? Number(confidence)
-    : 80;
+    : 60;
 
   ensurePreference(telegramId);
 
@@ -136,21 +136,23 @@ function getEligibleAlertUsers() {
       u.vip_expires_at,
       p.enabled,
       p.min_confidence,
-      p.pairs
+      p.pairs,
+      (SELECT COUNT(*) FROM alert_history h
+        WHERE h.telegram_id = u.telegram_id
+          AND h.sent_at >= date('now')) AS alerts_today
     FROM users u
     LEFT JOIN alert_preferences p
       ON p.telegram_id = u.telegram_id
-    WHERE u.is_vip = 1
-      AND (u.vip_expires_at IS NULL OR u.vip_expires_at > datetime('now'))
   `).all().map((row) => ({
     telegram_id: row.telegram_id,
     language: row.language === 'en' ? 'en' : 'ar',
     is_vip: Number(row.is_vip) === 1,
     enabled: row.enabled === null || row.enabled === undefined
-      ? true
+      ? false
       : Number(row.enabled) === 1,
-    min_confidence: Number(row.min_confidence) || 80,
-    pairs: normalizePairs(row.pairs)
+    min_confidence: Number(row.min_confidence) || 60,
+    pairs: normalizePairs(row.pairs),
+    alerts_today: Number(row.alerts_today) || 0
   }));
 }
 
